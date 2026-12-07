@@ -71,11 +71,10 @@ embeds = jnp.asarray(np.load(args.embeds), jnp.float32)
 t0 = time.perf_counter()
 model = onnx.load(args.onnx)
 print(f"fused {fuse_sdpa(model.graph)} attention sites", flush=True)
-n_bf16 = retype_float16(model.graph, weights=jnp.bfloat16,
-                        activations=jnp.float32)
-print(f"{n_bf16} GEMM weights stored bf16", flush=True)
+load = retype_float16(model.graph, weights=jnp.bfloat16,
+                      activations=jnp.float32)
 module = OnnxModule(model.graph, rngs=nnx.Rngs(0), frozen=False,
-                    min_param_bytes=1 << 20)
+                    min_param_bytes=1 << 20, load=load)
 del model
 gd, st = nnx.split(module)
 st = jax.device_put(st, dev)
