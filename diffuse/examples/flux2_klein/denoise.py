@@ -3,6 +3,8 @@
 Attention runs on metallas flash kernels (torch-decomposed SDPA sites fused
 via tonnx.passes.fuse_sdpa); weights travel as jit arguments
 (min_param_bytes) so the 8GB graph compiles in seconds instead of minutes.
+The f16 export runs mixed (tonnx.passes.retype_float16): GEMM weights bf16,
+activations f32, each GEMM bf16 x bf16 with f32 accumulation.
 Saves klein_latents.npy for decode.py.
 """
 
@@ -23,13 +25,7 @@ from diffuse.predictor import Predictor
 from metallas.flash import make_flash_attention
 from tonnx import ops as tonnx_ops
 from tonnx.module import OnnxModule
-from tonnx.passes import fuse_sdpa
-
-# The jax-metal plugin miscompiles f16; run everything bf16.
-_orig_cast = tonnx_ops.OPS["Cast"]
-tonnx_ops.OPS["Cast"] = lambda i, a: tuple(
-    o.astype(jnp.bfloat16) if getattr(o, "dtype", None) == jnp.float16 else o
-    for o in _orig_cast(i, a))
+from tonnx.passes import fuse_sdpa, retype_float16
 
 _flash = make_flash_attention()
 
@@ -38,10 +34,11 @@ def _flash_attention(inputs, attrs):
     q, k, v = inputs[:3]
     b, h, s, d = q.shape
     scale = attrs.get("scale", d ** -0.5)
-    # The exported graph mixes f32/bf16 operands (jnp promotes silently, the
-    # Pallas kernel is strict): run the whole site in bf16.
-    q, k, v = (x.astype(jnp.bfloat16).reshape(b * h, s, d) for x in (q, k, v))
-    return (_flash(q, k, v, scale=scale).reshape(b, h, s, d),)
+    # q, k, v arrive in f32 (retype_float16's activations); the kernel runs
+    # bf16, and its output goes back to f32 for the projection after it.
+    qkv = (x.astype(jnp.bfloat16).reshape(b * h, s, d) for x in (q, k, v))
+    out = _flash(*qkv, scale=scale)
+    return (out.reshape(b, h, s, d).astype(q.dtype),)
 
 
 tonnx_ops.OPS["Attention"] = _flash_attention
@@ -69,17 +66,17 @@ ap.add_argument("--seed", type=int, default=0)
 args = ap.parse_args()
 
 dev = jax.devices("metal")[0]
-embeds = jnp.asarray(np.load(args.embeds), jnp.bfloat16)
+embeds = jnp.asarray(np.load(args.embeds), jnp.float32)
 
 t0 = time.perf_counter()
 model = onnx.load(args.onnx)
 print(f"fused {fuse_sdpa(model.graph)} attention sites", flush=True)
+n_bf16 = retype_float16(model.graph, weights=jnp.bfloat16,
+                        activations=jnp.float32)
+print(f"{n_bf16} GEMM weights stored bf16", flush=True)
 module = OnnxModule(model.graph, rngs=nnx.Rngs(0), frozen=False,
                     min_param_bytes=1 << 20)
 del model
-for _, p in nnx.iter_graph(module):
-    if isinstance(p, nnx.Param) and p.value.dtype == jnp.float16:
-        p.value = p.value.astype(jnp.bfloat16)
 gd, st = nnx.split(module)
 st = jax.device_put(st, dev)
 print(f"load: {time.perf_counter() - t0:.1f}s", flush=True)
@@ -100,10 +97,10 @@ with jax.default_device(dev):
 
     def network_fn(latents, t):
         lb = latents[None] if latents.ndim == 2 else latents
-        tt = jnp.reshape(t, (-1,)).astype(jnp.bfloat16)
-        v = f(st, lb.astype(jnp.bfloat16), embeds, tt, img_ids, txt_ids)
+        tt = jnp.reshape(t, (-1,)).astype(jnp.float32)
+        v = f(st, lb.astype(jnp.float32), embeds, tt, img_ids, txt_ids)
         v = v[0] if isinstance(v, tuple) else v
-        return v[0].astype(jnp.float32) if latents.ndim == 2 else v.astype(jnp.float32)
+        return v[0] if latents.ndim == 2 else v
 
     flow = Flow(tf=1.0)
     predictor = Predictor(model=flow, network=network_fn, prediction_type="velocity")

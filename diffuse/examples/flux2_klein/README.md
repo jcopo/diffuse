@@ -38,12 +38,15 @@ hand off through `klein_embeds.npy` / `klein_latents.npy`.
 
 - `denoise.py` rewrites the 25 torch-decomposed SDPA sites to `Attention`
   nodes (`tonnx.passes.fuse_sdpa`) and runs them on metallas flash; bf16
-  latents differ from the exact reference by ~0.8% relative RMS.
+  latents differed from the exact reference by ~0.8% relative RMS (measured
+  before `retype_float16`).
 - Weights travel as jit arguments (`frozen=False, min_param_bytes=1MB`)
   instead of XLA constants — compile drops from minutes to seconds. Keep the
   small tensors as constants: hundreds of parameter buffers crash the Metal
   shader compiler.
-- Everything is cast to bf16: the metal plugin's f16 path miscompiles.
+- The f16 export runs mixed (`tonnx.passes.retype_float16`): GEMM weights
+  bf16, activations f32, each GEMM bf16 x bf16 with f32 accumulation. It needs
+  zml-xla's bf16 x bf16 -> f32 GEMM (`d5acf565ad`).
 
 [tonnx]: https://github.com/jacopoiollo/tonnx
 [metallas]: https://github.com/jacopoiollo/metallas
